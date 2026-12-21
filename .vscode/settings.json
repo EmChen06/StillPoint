@@ -1,6 +1,7 @@
 {
     "nrf-connect.applications": [
         "${workspaceFolder}\\peripheral_hr",
-        "${workspaceFolder}\\tmp11x"
+        "${workspaceFolder}\\tmp11x",
+        "${workspaceFolder}\\max30102_test"
     ]
 }

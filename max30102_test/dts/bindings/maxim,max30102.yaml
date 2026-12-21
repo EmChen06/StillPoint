@@ -1,0 +1,8 @@
+# Tells devicetree what a "maxim,max30102" node is. Zephyr has no binding
+# for this chip, so StillPoint provides its own.
+
+description: MAX30102 PPG sensor
+
+compatible: "maxim,max30102"
+
+include: i2c-device.yaml

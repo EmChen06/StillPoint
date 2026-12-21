@@ -1,0 +1,6 @@
+&arduino_i2c {
+	max30102: max30102@57 {
+		compatible = "maxim,max30102";
+		reg = <0x57>;
+	};
+};
