@@ -32,5 +32,35 @@ int main(void)
 	}
 
 	printk("MAX30102 found\n");
+
+	ret = max30102_start(&ppg_bus);
+	if (ret) {
+		printk("MAX30102 start failed (%d)\n", ret);
+		return 0;
+	}
+
+	printk("MAX30102 sampling\n");
+
+	struct max30102_sample samples[32]; /* room for a full FIFO */
+	size_t lost;
+
+	while (1) {
+		k_msleep(200); /* the FIFO fills in about 320 ms at 100 Hz */
+
+		ret = max30102_read(&ppg_bus, samples, ARRAY_SIZE(samples), &lost);
+		if (ret < 0) {
+			printk("MAX30102 read failed (%d)\n", ret);
+			continue;
+		}
+
+		if (lost > 0) {
+			printk("lost %u samples\n", (unsigned int)lost);
+		}
+
+		for (int i = 0; i < ret; i++) {
+			printk("%u\n", samples[i].ir_led_value);
+		}
+	}
+
 	return 0;
 }

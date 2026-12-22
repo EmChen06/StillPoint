@@ -76,6 +76,7 @@ struct max30102_config {
 	enum max30102_sample_avg sample_avg;
 	uint8_t ir_current; /* Table 8 code: about 0.2 mA per step, 0x1F = 6.2 mA typ */
 };
+
 /**
  * Check the sensor is present, reset it and apply cfg. Sampling does not
  * start until max30102_start().

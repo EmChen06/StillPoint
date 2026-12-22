@@ -46,6 +46,8 @@
 /* ---- Bits inside registers ---- */
 #define MAX30102_MODE_RESET BIT(6) /* MODE_CONFIG: write 1 to reset; chip clears it when done */
 #define MAX30102_MODE_MASK BIT_MASK(3) /* MODE_CONFIG: 3 bits for mode selection */
+#define MAX30102_MODE_SHDN BIT(7) /* MODE_CONFIG: 1 = shutdown, 0 = normal operation */
+#define MAX30102_MULTI_LED 0x07 /* MODE_CONFIG: 7 = multi-LED mode */
 
 /* SPO2_CONFIG (0x0A) fields, datasheet p. 18 */
 #define MAX30102_SPO2_ADC_RGE GENMASK(6, 5)
@@ -60,6 +62,12 @@
 /* Multi-LED slot fields (0x11), p. 21, and the slot codes from Table 9 */
 #define MAX30102_SLOT1       GENMASK(2, 0)
 #define MAX30102_SLOT_LED_IR 0x2
+
+/* ---- FIFO layout (p. 13-14) ---- */
+#define MAX30102_FIFO_DEPTH        32              /* samples the FIFO holds */
+#define MAX30102_BYTES_PER_SAMPLE  3               /* one active slot (IR) = 3 bytes */
+#define MAX30102_FIFO_PTR_MASK     GENMASK(4, 0)   /* pointers are 5 bits: 0-31 */
+#define MAX30102_FIFO_DATA_MASK    GENMASK(17, 0)  /* 18 data bits per sample */
 
 /* ---- Expected values ---- */
 #define MAX30102_PART_ID_VALUE 0x15
@@ -114,6 +122,150 @@ static int max30102_reset(const struct i2c_dt_spec *bus)
 
 /* ---- Public functions (declared in max30102.h) ---- */
 
+int max30102_read(const struct i2c_dt_spec *bus, struct max30102_sample *samples,
+		  size_t max_samples, size_t *lost_samples)
+{
+	uint8_t ptrs[3]; /* WR_PTR, OVF_COUNTER, RD_PTR: three registers in a row */
+	uint8_t data[MAX30102_FIFO_DEPTH * MAX30102_BYTES_PER_SAMPLE];
+	size_t count;
+	int ret;
+
+	if (samples == NULL || lost_samples == NULL) {
+		return -EINVAL;
+	}
+
+	/* 1. Read the pointers and the lost-sample count in one go. This must
+	 *    come before reading data: OVF_COUNTER resets once a sample is
+	 *    read (p. 13).
+	 */
+	ret = i2c_burst_read_dt(bus, MAX30102_FIFO_WR_PTR, ptrs, sizeof(ptrs));
+	if (ret) {
+		return ret;
+	}
+
+	uint8_t wr = ptrs[0] & MAX30102_FIFO_PTR_MASK;
+	uint8_t ovf = ptrs[1] & MAX30102_FIFO_PTR_MASK;
+	uint8_t rd = ptrs[2] & MAX30102_FIFO_PTR_MASK;
+
+	/* 2. How many samples are waiting? The gap between the pointers,
+	 *    wrapped around the 32-slot ring. Equal pointers mean empty,
+	 *    unless samples are being lost, which means full.
+	 */
+	count = (wr - rd) & MAX30102_FIFO_PTR_MASK;
+	if (count == 0 && ovf > 0) {
+		count = MAX30102_FIFO_DEPTH;
+	}
+
+	/* 3. Never write past the end of the caller's array. */
+	if (count > max_samples) {
+		count = max_samples;
+	}
+
+	/* Saturates at 31 (p. 13), so 31 means "31 or more". */
+	*lost_samples = ovf;
+
+	if (count == 0) {
+		return 0;
+	}
+
+	/* 4. One burst read: FIFO_DATA hands over the next sample each time
+	 *    and moves RD_PTR on by itself (p. 14).
+	 */
+	ret = i2c_burst_read_dt(bus, MAX30102_FIFO_DATA, data,
+				count * MAX30102_BYTES_PER_SAMPLE);
+	if (ret) {
+		return ret;
+	}
+
+	/* 5. Rebuild each sample: 3 bytes, most significant first, 18 data
+	 *    bits with the top bit always at bit 17 (p. 14).
+	 */
+	for (size_t i = 0; i < count; i++) {
+		const uint8_t *b = &data[i * MAX30102_BYTES_PER_SAMPLE];
+		uint32_t raw = ((uint32_t)b[0] << 16) | ((uint32_t)b[1] << 8) | b[2];
+
+		samples[i].ir_led_value = raw & MAX30102_FIFO_DATA_MASK;
+	}
+
+	return (int)count;
+}
+
+int max30102_stop(const struct i2c_dt_spec *bus)
+{
+	uint8_t mode;
+	int ret;
+
+	/* Read, change one bit, write: set SHDN and leave the mode alone, so
+	 * start() can wake the chip with the same settings. Registers keep
+	 * their values in shutdown (p. 18).
+	 */
+	ret = max30102_read_reg(bus, MAX30102_MODE_CONFIG, &mode);
+	if (ret) {
+		return ret;
+	}
+
+	return max30102_write_reg(bus, MAX30102_MODE_CONFIG, mode | MAX30102_MODE_SHDN);
+}
+
+int max30102_start(const struct i2c_dt_spec *bus)
+{
+	uint8_t mode = FIELD_PREP(MAX30102_MODE_MASK, MAX30102_MULTI_LED);
+	uint8_t expected; /* SPO2_CONFIG as init wrote it */
+	uint8_t actual;   /* SPO2_CONFIG once sampling has started */
+	int ret;
+
+	/* What init asked for: the chip hasn't changed it yet. */
+	ret = max30102_read_reg(bus, MAX30102_SPO2_CONFIG, &expected);
+	if (ret) {
+		return ret;
+	}
+
+	/* 1. Valid mode but still asleep, so the FIFO pointers become
+	 *    writable (p. 13) without the LED running yet.
+	 */
+	ret = max30102_write_reg(bus, MAX30102_MODE_CONFIG, mode | MAX30102_MODE_SHDN);
+	if (ret) {
+		return ret;
+	}
+
+	/* 2. Empty the FIFO so the first read starts from fresh data (p. 14). */
+	ret = max30102_write_reg(bus, MAX30102_FIFO_WR_PTR, 0x00);
+	if (ret) {
+		return ret;
+	}
+	ret = max30102_write_reg(bus, MAX30102_OVF_COUNTER, 0x00);
+	if (ret) {
+		return ret;
+	}
+	ret = max30102_write_reg(bus, MAX30102_FIFO_RD_PTR, 0x00);
+	if (ret) {
+		return ret;
+	}
+
+	/* 3. Wake up: sampling starts now. */
+	ret = max30102_write_reg(bus, MAX30102_MODE_CONFIG, mode);
+	if (ret) {
+		return ret;
+	}
+
+	/* The chip silently lowers a sample rate too high for the pulse width
+	 * (p. 19). Tested 2026-12-22: SPO2_CONFIG 0x3F (3200 Hz, 411 us) read
+	 * back unchanged until the mode was set, then became 0x37 (1000 Hz).
+	 * With one slot it follows Table 12 (HR mode), not Table 11.
+	 */
+	ret = max30102_read_reg(bus, MAX30102_SPO2_CONFIG, &actual);
+	if (ret == 0 && actual != expected) {
+		ret = -ENOTSUP; /* rate and pulse width combination not allowed */
+	}
+	if (ret) {
+		(void)max30102_stop(bus); /* don't leave the LED running on failure */
+		return ret;
+	}
+
+	return 0;
+}
+
+
 int max30102_init(const struct i2c_dt_spec *bus, const struct max30102_config *cfg)
 {
 	uint8_t part_id;
@@ -160,22 +312,13 @@ int max30102_init(const struct i2c_dt_spec *bus, const struct max30102_config *c
 			     FIELD_PREP(MAX30102_SPO2_LED_PW, cfg->pulse_width);
 	uint8_t fifo_value = FIELD_PREP(MAX30102_FIFO_SMP_AVE, cfg->sample_avg);
 	uint8_t slot_value = FIELD_PREP(MAX30102_SLOT1, MAX30102_SLOT_LED_IR);
-	uint8_t readback;
 
+	/* Not read back here: the chip only lowers an invalid sample rate once
+	 * sampling starts, so max30102_start() does that check.
+	 */
 	ret = max30102_write_reg(bus, MAX30102_SPO2_CONFIG, spo2_value);
 	if (ret) {
 		return ret;
-	}
-
-	/* The chip silently lowers a sample rate too high for the pulse
-	 * width (p. 19), so check it kept what we asked for.
-	 */
-	ret = max30102_read_reg(bus, MAX30102_SPO2_CONFIG, &readback);
-	if (ret) {
-		return ret;
-	}
-	if (readback != spo2_value) {
-		return -ENOTSUP; /* this rate and pulse width combination isn't allowed */
 	}
 
 	ret = max30102_write_reg(bus, MAX30102_FIFO_CONFIG, fifo_value);
