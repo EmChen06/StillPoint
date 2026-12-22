@@ -6,6 +6,9 @@ build*/
 *.key
 .env
 
+# Python bytecode
+__pycache__/
+
 # Editor and OS clutter
 *.swp
 *~
