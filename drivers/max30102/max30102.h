@@ -24,10 +24,64 @@ struct max30102_sample {
     uint32_t ir_led_value; /* 18-bit value from the IR LED */
 };
 
-/* Check the sensor is present and get it ready.
+/* Settings main.c can choose. Each enum value equals the datasheet's
+ * register code, so the driver only has to shift it into place, and
+ * main.c never needs to know which bits it lands in.
+ */
+
+/* Samples per second (datasheet Table 6) */
+enum max30102_sample_rate {
+	MAX30102_SR_50 = 0,
+	MAX30102_SR_100 = 1,
+	MAX30102_SR_200 = 2,
+	MAX30102_SR_400 = 3,
+	MAX30102_SR_800 = 4,
+	MAX30102_SR_1000 = 5,
+	MAX30102_SR_1600 = 6,
+	MAX30102_SR_3200 = 7,
+};
+
+/* LED pulse width, which also sets ADC resolution (Table 7).
+ * Longer pulse: more resolution, but the LED is on longer and costs power.
+ */
+enum max30102_pulse_width {
+	MAX30102_PW_69US_15BIT = 0,
+	MAX30102_PW_118US_16BIT = 1,
+	MAX30102_PW_215US_17BIT = 2,
+	MAX30102_PW_411US_18BIT = 3,
+};
+
+/* ADC full-scale range in nA (Table 5) */
+enum max30102_adc_range {
+	MAX30102_ADC_2048NA = 0,
+	MAX30102_ADC_4096NA = 1,
+	MAX30102_ADC_8192NA = 2,
+	MAX30102_ADC_16384NA = 3,
+};
+
+/* Samples averaged on the chip into one FIFO sample (Table 3) */
+enum max30102_sample_avg {
+	MAX30102_AVG_1 = 0, /* no averaging */
+	MAX30102_AVG_2 = 1,
+	MAX30102_AVG_4 = 2,
+	MAX30102_AVG_8 = 3,
+	MAX30102_AVG_16 = 4,
+	MAX30102_AVG_32 = 5,
+};
+
+struct max30102_config {
+	enum max30102_sample_rate sample_rate;
+	enum max30102_pulse_width pulse_width;
+	enum max30102_adc_range adc_range;
+	enum max30102_sample_avg sample_avg;
+	uint8_t ir_current; /* Table 8 code: about 0.2 mA per step, 0x1F = 6.2 mA typ */
+};
+/**
+ * Check the sensor is present, reset it and apply cfg. Sampling does not
+ * start until max30102_start().
  * Returns 0 on success, or a negative error code.
  */
-int max30102_init(const struct i2c_dt_spec *bus);
+int max30102_init(const struct i2c_dt_spec *bus, const struct max30102_config *cfg);
 
 /* TODO: how does main.c start and stop sampling? 
     max30102_start() and max30102_stop() functions

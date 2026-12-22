@@ -1,0 +1,13 @@
+# Build output: generated from source, rebuild with west build
+build*/
+
+# Secrets: MCUboot signing keys and similar. Keep them outside the repo too.
+*.pem
+*.key
+.env
+
+# Editor and OS clutter
+*.swp
+*~
+.DS_Store
+Thumbs.db
