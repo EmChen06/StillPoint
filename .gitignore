@@ -6,6 +6,9 @@ build*/
 *.key
 .env
 
+# PPG recordings: your own physiological data, kept out of the public repo
+recordings/
+
 # Python bytecode
 __pycache__/
 
