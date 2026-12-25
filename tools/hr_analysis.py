@@ -4,9 +4,9 @@ Usage:
     python tools/hr_analysis.py recordings/fake_72.csv
     python tools/hr_analysis.py recordings/fake_72.csv --window 0.05
 
-Step 1 (done): remove the slow drift with a moving average.
-Step 2 (yours): find the dips.
-Step 3 (yours): turn the gaps between dips into BPM.
+Step 1: remove the slow drift with a moving average.
+Step 2: find the dips, with a threshold relative to recent dips.
+Step 3: turn the gaps between dips into BPM (median).
 """
 
 import argparse
@@ -55,17 +55,36 @@ beats = ir - baseline  # what's left: the beat wobble, centred on 0
 
 # Step 2: find the dips. Written as a plain loop over one sample at a time,
 # because that is how it will run in C on the nRF52840.
-DIP_THRESHOLD = -300   # counts; fake dips reach ~-600, noise ~+/-50
-MIN_GAP_S = 0.3        # beats closer than this would be over 200 BPM
+#
+# The threshold is relative: a dip must be at least THRESHOLD_FRACTION as
+# deep as the deepest point in the last LOOKBACK_S seconds. A fixed number
+# failed on real data, where dips were half as deep as in the fake signal,
+# and finger pressure changes the size of the pulse.
+MIN_GAP_S = 0.4           # caps detection at 150 BPM: enough for sleep, not
+                          # for hard exercise. At 0.3 s, a small notch just
+                          # after some real dips was counted as an extra beat.
+LOOKBACK_S = 2.0          # long enough to hold a full beat even at 30 BPM
+THRESHOLD_FRACTION = 0.5  # tried 0.4-0.6 on still.csv; 0.5 balanced misses and extras
+NOISE_FLOOR = -50         # counts; never accept a dip shallower than this,
+                          # or pure noise (no finger) would count as beats
 min_gap = int(MIN_GAP_S * SAMPLE_RATE_HZ)
+lookback = int(LOOKBACK_S * SAMPLE_RATE_HZ)
 
-dips = []  # sample index of each beat
-for i in range(1, len(beats) - 1):
+dips = []                          # sample index of each beat
+threshold = np.full(len(beats), np.nan)  # kept only for the plot
+
+# Start after one full lookback window: before that, the window holds too
+# few samples to know how deep a real dip is.
+for i in range(lookback, len(beats) - 1):
+    # Relative threshold from the recent past only, as firmware would see it.
+    recent_deepest = beats[i - lookback:i + 1].min()
+    threshold[i] = min(THRESHOLD_FRACTION * recent_deepest, NOISE_FLOOR)
+
     # Rule 1: the bottom of a dip is lower than both neighbours.
     if not (beats[i] < beats[i - 1] and beats[i] < beats[i + 1]):
         continue
-    # Rule 2: deep enough to be a beat, not a noise wiggle.
-    if beats[i] > DIP_THRESHOLD:
+    # Rule 2: deep enough compared with recent dips, not a noise wiggle.
+    if beats[i] > threshold[i]:
         continue
     # Rule 3: far enough from the last dip to be a new beat...
     if not dips or i - dips[-1] >= min_gap:
@@ -80,9 +99,11 @@ print(f"Found {len(dips)} dips")
 # N dips have N - 1 gaps. range() stops before its end value, so k runs
 # 0 .. len(dips) - 2, and dips[k + 1] reaches the last dip.
 bpms = []
+bpm_times = []  # when each per-beat value happened: the later dip of the gap
 for k in range(len(dips) - 1):
     gap_s = (dips[k + 1] - dips[k]) / SAMPLE_RATE_HZ
     bpms.append(60 / gap_s)
+    bpm_times.append(t[dips[k + 1]])
 
 if not bpms:
     # 0 or 1 dip: no finger, or too short. Report nothing rather than guess.
@@ -94,7 +115,8 @@ else:
           f"(median of {len(bpms)} gaps; mean {np.mean(bpms):.1f}; "
           f"range {min(bpms):.1f}-{max(bpms):.1f})")
 
-fig, (top, bottom) = plt.subplots(2, 1, sharex=True, figsize=(11, 6))
+fig, (top, bottom, rate) = plt.subplots(
+    3, 1, sharex=True, figsize=(11, 8), gridspec_kw={"height_ratios": [2, 2, 1.5]})
 top.plot(t, ir, label="raw IR")
 top.plot(t, baseline, label=f"baseline ({args.window:g} s moving average)")
 top.set_ylabel("counts")
@@ -103,11 +125,21 @@ top.set_title(args.file)
 
 bottom.plot(t, beats, color="tab:green")
 bottom.axhline(0, color="grey", linewidth=0.5)
-bottom.axhline(DIP_THRESHOLD, color="grey", linewidth=0.5, linestyle="--")
+bottom.plot(t, threshold, color="grey", linewidth=0.8, linestyle="--", label="threshold")
 bottom.plot(t[dips], beats[dips], "rx", label=f"{len(dips)} dips")
 bottom.legend(loc="upper right")
 bottom.set_ylabel("raw - baseline")
-bottom.set_xlabel("time (s)")
+
+# Per-beat heart rate over time. Clean stretches sit in a tight band;
+# missed beats show as low points and extra beats as high points.
+rate.plot(bpm_times, bpms, "o-", markersize=3, linewidth=0.8)
+if bpms:
+    rate.axhline(np.median(bpms), color="tab:red", linewidth=0.8,
+                 label=f"median {np.median(bpms):.1f} BPM")
+    rate.legend(loc="upper right")
+rate.set_ylim(0, 160)
+rate.set_ylabel("BPM per beat")
+rate.set_xlabel("time (s)")
 
 plt.tight_layout()
 if args.png:
