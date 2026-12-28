@@ -12,7 +12,8 @@ Early development, on the nRF52840 DK.
 - [x] BLE link to a phone, using Zephyr's `peripheral_hr` sample with **simulated** heart-rate data
 - [x] TMP117 temperature sensor reading over I2C
 - [x] MAX30102 driver written from the datasheet, streaming raw IR PPG samples
-- [ ] Heart-rate estimation and overnight trends
+- [x] Heart-rate algorithm prototyped in Python on recorded and synthetic PPG data
+- [ ] Heart-rate estimation on the device, with motion rejection and overnight trends
 - [ ] Custom GATT service with notification-based streaming
 - [ ] Over-the-air firmware updates with rollback (MCUboot)
 - [ ] Measured power budget
@@ -47,7 +48,7 @@ Both sensors share one I2C bus on the DK's Arduino header.
 | `max30102_test/` | Bring-up app: initialises the MAX30102 and prints raw IR samples |
 | `tmp11x/` | TMP117 temperature reading, based on Zephyr's `tmp11x` sample |
 | `peripheral_hr/` | BLE heart-rate demo with simulated data, based on Zephyr's sample |
-| `tools/` | PC-side helpers, such as the live PPG plotter |
+| `tools/` | PC-side Python: live PPG plotter and recorder, synthetic PPG generator, heart-rate prototype |
 
 ## MAX30102 driver
 
@@ -58,6 +59,18 @@ A small C driver written from the datasheet rather than Zephyr's MAX30101 driver
 - Samples the IR LED only, in multi-LED mode
 - Detects when the chip silently lowers an unsupported sample rate, and refuses to start
 - Reads every waiting sample in one I2C transfer, and reports samples lost to FIFO overflow
+
+## Heart-rate prototype
+
+The heart-rate algorithm is developed in Python first, on recorded data, then ported to C. It is written as a plain loop over one sample at a time, using only past samples, so it maps directly onto firmware.
+
+1. **Remove drift:** subtract a 1-second moving average, leaving only the beat-to-beat wobble.
+2. **Find beats:** a beat is a local minimum deeper than half the deepest point of the last 2 seconds (never shallower than a fixed noise floor), and at least 0.4 s after the previous beat.
+3. **Estimate heart rate:** convert each gap between beats to BPM, and take the median, so a few missed or false beats barely move the result.
+
+The threshold is relative because a fixed one, tuned on synthetic data, missed most beats on a real recording, where the pulse was half as deep. The 0.4 s minimum gap stops a small notch after each pulse being counted as an extra beat, and caps detection at 150 BPM, which suits sleep but not hard exercise.
+
+**Results so far,** from a fingertip at rest: within about 2 BPM of a consumer smartwatch. During movement it misses many beats, so motion rejection is the next step. Wrist recordings, which have a weaker pulse, are still to come.
 
 ## Software
 
@@ -84,6 +97,21 @@ python tools/plot_ppg.py COM5
 ```
 
 With a finger resting lightly on the sensor, the pulse appears as a small repeating wave.
+
+To record while plotting, then estimate heart rate from the recording:
+
+```
+python tools/plot_ppg.py COM5 --save recordings/still.csv
+python tools/hr_analysis.py recordings/still.csv
+```
+
+To test the algorithm without hardware, generate a synthetic recording with a known heart rate:
+
+```
+python tools/make_fake_ppg.py --bpm 72 --out recordings/fake_72.csv
+```
+
+Recordings are git-ignored, because they are personal physiological data.
 
 ### `peripheral_hr`
 
